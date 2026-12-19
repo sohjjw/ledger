@@ -436,6 +436,23 @@ html{touch-action:manipulation;}
   .drawer-add .btn{padding:12px;font-size:14px;}
   html.lock{overflow:hidden;}
 }
+
+/* "Which transactions?" dialog */
+.scope-overlay{z-index:70;}
+.scope-opt{
+  display:flex;gap:10px;align-items:flex-start;padding:10px 12px;margin-bottom:8px;
+  border:1px solid var(--rule);border-radius:3px;background:#fff;cursor:pointer;
+}
+.scope-opt input{margin:3px 0 0;flex:none;width:16px;height:16px;padding:0;accent-color:var(--green);}
+.scope-opt b{display:block;font-size:13.5px;}
+.scope-opt small{display:block;font-size:11.5px;color:var(--ink-soft);margin-top:2px;line-height:1.35;}
+.scope-opt.disabled{opacity:.45;cursor:default;}
+.scope-opt:has(input:checked){border-color:var(--green);background:rgba(46,79,62,0.07);}
+@media (max-width:480px), (max-height:620px){
+  .scope-opt{padding:8px 10px;margin-bottom:6px;gap:8px;}
+  .scope-opt b{font-size:12.5px;}
+  .scope-opt small{font-size:10.5px;}
+}
 </style>
 </head>
 <body>
@@ -579,6 +596,35 @@ html{touch-action:manipulation;}
       <button class="btn btn-danger" id="addDeleteBtn" style="display:none;">Delete</button>
       <button class="btn btn-ghost" id="addCancelBtn">Cancel</button>
       <button class="btn btn-primary" id="addSaveBtn">Add transaction</button>
+    </div>
+  </div>
+</div>
+
+<!-- Which transactions? (recurring edits) -->
+<div class="modal-overlay scope-overlay" id="scopeModalOverlay">
+  <div class="modal">
+    <div class="modal-head">
+      <h3>Apply changes to…</h3>
+      <button class="drawer-close" id="scopeClose" aria-label="Close">×</button>
+    </div>
+    <div class="modal-body">
+      <p class="hint" id="scopeIntro"></p>
+      <label class="scope-opt" id="scopeOptThis">
+        <input type="radio" name="scope" id="scopeRadioThis" value="this">
+        <span><b>This transaction only</b><small id="scopeThisHint"></small></span>
+      </label>
+      <label class="scope-opt" id="scopeOptFuture">
+        <input type="radio" name="scope" id="scopeRadioFuture" value="future">
+        <span><b>This and all future transactions</b><small id="scopeFutureHint"></small></span>
+      </label>
+      <label class="scope-opt" id="scopeOptAll">
+        <input type="radio" name="scope" id="scopeRadioAll" value="all">
+        <span><b>All transactions in the series</b><small id="scopeAllHint"></small></span>
+      </label>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-ghost" id="scopeCancelBtn">Cancel</button>
+      <button class="btn btn-primary" id="scopeApplyBtn">Apply</button>
     </div>
   </div>
 </div>
@@ -834,6 +880,27 @@ html{touch-action:manipulation;}
     return results;
   }
 
+  // A series has base values plus optional changes: `revisions` (new values from a date onward,
+  // oldest first) and `overrides` (new values for one single date).
+  function valuesOn(rule, dateISO){
+    var v = {type:rule.type, amount:rule.amount, description:rule.description, edited:false};
+    (rule.revisions || []).forEach(function(rv){
+      if(rv.from <= dateISO){ v.type = rv.type; v.amount = rv.amount; v.description = rv.description; v.edited = true; }
+    });
+    var o = rule.overrides && rule.overrides[dateISO];
+    if(o){ v.type = o.type; v.amount = o.amount; v.description = o.description; v.edited = true; }
+    return v;
+  }
+  // What the series pays going forward: its newest revision, otherwise its base values.
+  function latestValues(rule){
+    var revs = rule.revisions || [];
+    var src = revs.length ? revs[revs.length - 1] : rule;
+    return {type:src.type, amount:src.amount, description:src.description};
+  }
+  function hasSeriesChanges(rule){
+    return !!((rule.revisions && rule.revisions.length) || (rule.overrides && Object.keys(rule.overrides).length));
+  }
+
   function netSum(rangeStartISO, rangeEndISO){
     if(cmpISO(rangeStartISO, rangeEndISO) > 0) return 0;
     var total = 0;
@@ -844,8 +911,9 @@ html{touch-action:manipulation;}
     });
     state.scheduled.forEach(function(rule){
       var occ = getOccurrences(rule, rangeStartISO, rangeEndISO);
-      occ.forEach(function(){
-        total += (rule.type === "in" ? 1 : -1) * rule.amount;
+      occ.forEach(function(dateISO){
+        var v = valuesOn(rule, dateISO);
+        total += (v.type === "in" ? 1 : -1) * v.amount;
       });
     });
     return total;
@@ -865,12 +933,13 @@ html{touch-action:manipulation;}
   function getDayTransactions(dateISO){
     var list = [];
     state.adhoc.forEach(function(t){
-      if(t.date === dateISO) list.push({id:t.id, type:t.type, amount:t.amount, description:t.description, recurring:false});
+      if(t.date === dateISO) list.push({id:t.id, type:t.type, amount:t.amount, description:t.description, recurring:false, date:dateISO});
     });
     state.scheduled.forEach(function(rule){
       var occ = getOccurrences(rule, dateISO, dateISO);
       if(occ.length){
-        list.push({id:rule.id, type:rule.type, amount:rule.amount, description:rule.description, recurring:true, freq:rule.frequency});
+        var v = valuesOn(rule, dateISO);
+        list.push({id:rule.id, type:v.type, amount:v.amount, description:v.description, recurring:true, freq:rule.frequency, date:dateISO, edited:v.edited});
       }
     });
     return list;
@@ -904,15 +973,16 @@ html{touch-action:manipulation;}
 
     state.adhoc.forEach(function(t){
       if(cmpISO(t.date, gridStartISO) >= 0 && cmpISO(t.date, gridEndISO) <= 0){
-        dailyData[t.date].txns.push({id:t.id, type:t.type, amount:t.amount, description:t.description, recurring:false});
+        dailyData[t.date].txns.push({id:t.id, type:t.type, amount:t.amount, description:t.description, recurring:false, date:t.date});
         dailyData[t.date].net += (t.type === "in" ? 1 : -1) * t.amount;
       }
     });
     state.scheduled.forEach(function(rule){
       var occ = getOccurrences(rule, gridStartISO, gridEndISO);
       occ.forEach(function(dateISO){
-        dailyData[dateISO].txns.push({id:rule.id, type:rule.type, amount:rule.amount, description:rule.description, recurring:true});
-        dailyData[dateISO].net += (rule.type === "in" ? 1 : -1) * rule.amount;
+        var v = valuesOn(rule, dateISO);
+        dailyData[dateISO].txns.push({id:rule.id, type:v.type, amount:v.amount, description:v.description, recurring:true, date:dateISO});
+        dailyData[dateISO].net += (v.type === "in" ? 1 : -1) * v.amount;
       });
     });
 
@@ -972,7 +1042,7 @@ html{touch-action:manipulation;}
         tick.title = "Edit transaction";
         tick.addEventListener("click", function(ev){
           if(ev) ev.stopPropagation();
-          openEditModal(t.recurring ? "scheduled" : "adhoc", t.id);
+          openEditModal(t.recurring ? "scheduled" : "adhoc", t.id, t.date);
         });
         tickList.appendChild(tick);
       });
@@ -1060,7 +1130,7 @@ html{touch-action:manipulation;}
           b.appendChild(mk("span", "ag-amt", (t.type === "in" ? "+" : "-") + fmtMoney(t.amount).replace("-", "")));
           b.addEventListener("click", function(ev){
             if(ev) ev.stopPropagation();
-            openEditModal(t.recurring ? "scheduled" : "adhoc", t.id);
+            openEditModal(t.recurring ? "scheduled" : "adhoc", t.id, t.date);
           });
           list.appendChild(b);
         });
@@ -1137,13 +1207,13 @@ html{touch-action:manipulation;}
         row.setAttribute("role", "button");
         row.title = "Edit transaction";
         row.addEventListener("click", function(){
-          openEditModal(t.recurring ? "scheduled" : "adhoc", t.id);
+          openEditModal(t.recurring ? "scheduled" : "adhoc", t.id, t.date);
         });
         row.addEventListener("keydown", function(ev){
           if(ev.target !== row) return;
           if(ev.key === "Enter" || ev.key === " "){
             ev.preventDefault();
-            openEditModal(t.recurring ? "scheduled" : "adhoc", t.id);
+            openEditModal(t.recurring ? "scheduled" : "adhoc", t.id, t.date);
           }
         });
         var left = document.createElement("div");
@@ -1155,7 +1225,7 @@ html{touch-action:manipulation;}
         if(t.recurring){
           var tag = document.createElement("div");
           tag.className = "txn-tag";
-          tag.textContent = "Recurring · " + FREQ_LABEL[t.freq];
+          tag.textContent = "Recurring · " + FREQ_LABEL[t.freq] + (t.edited ? " · edited" : "");
           left.appendChild(tag);
         }
         row.appendChild(left);
@@ -1231,15 +1301,23 @@ html{touch-action:manipulation;}
     document.getElementById("addModalOverlay").classList.add("open");
   }
 
-  function openEditModal(kind, id){
+  function openEditModal(kind, id, occDate){
     var list = kind === "scheduled" ? state.scheduled : state.adhoc;
     var item = list.filter(function(x){ return x.id === id; })[0];
     if(!item) return;
-    editing = {kind:kind, id:id};
+    editing = {kind:kind, id:id, date:occDate || null};
     setAddModalMode(true, kind === "scheduled");
-    setType(item.type);
-    document.getElementById("amountInput").value = item.amount;
-    document.getElementById("descInput").value = item.description;
+    // For a series, show the values that transaction actually has on the tapped date.
+    var vals = item;
+    if(kind === "scheduled"){
+      vals = occDate ? valuesOn(item, occDate) : latestValues(item);
+      document.getElementById("editSeriesNote").textContent = occDate
+        ? "This is a recurring transaction. You're editing the one on " + fmtShortDate(occDate) + ". When you save, you'll choose which ones to change."
+        : "This is a recurring transaction. Changes apply to the whole series.";
+    }
+    setType(vals.type);
+    document.getElementById("amountInput").value = vals.amount;
+    document.getElementById("descInput").value = vals.description;
     if(kind === "scheduled"){
       document.getElementById("dateInput").value = item.startDate;
       document.getElementById("repeatSelect").value = item.frequency;
@@ -1258,6 +1336,67 @@ html{touch-action:manipulation;}
   function closeAddModal(){
     editing = null;
     document.getElementById("addModalOverlay").classList.remove("open");
+  }
+
+  /* ---------- "which transactions?" dialog for recurring edits ---------- */
+  var scopeCb = null;
+  function closeScopeModal(){
+    scopeCb = null;
+    document.getElementById("scopeModalOverlay").classList.remove("open");
+  }
+  function askScope(occDate, canNarrow, cb){
+    scopeCb = cb;
+    var when = occDate ? fmtShortDate(occDate) : "";
+    document.getElementById("scopeIntro").textContent = canNarrow
+      ? "This is a recurring transaction. Which ones should get your changes?"
+      : "You changed the start date, repeat or end date. Those can only apply to the whole series.";
+    document.getElementById("scopeThisHint").textContent = "Only the one on " + when + ".";
+    document.getElementById("scopeFutureHint").textContent = "The one on " + when + " and every later one. Earlier ones stay as they are.";
+    document.getElementById("scopeAllHint").textContent = "Every one in the series, including earlier ones, will use the values in the form. Past balances change too.";
+    var rt = document.getElementById("scopeRadioThis"), rf = document.getElementById("scopeRadioFuture"), ra = document.getElementById("scopeRadioAll");
+    rt.disabled = !canNarrow; rf.disabled = !canNarrow;
+    rt.checked = canNarrow; rf.checked = false; ra.checked = !canNarrow;
+    ["scopeOptThis", "scopeOptFuture"].forEach(function(id){
+      var el = document.getElementById(id);
+      if(canNarrow) el.classList.remove("disabled"); else el.classList.add("disabled");
+    });
+    document.getElementById("scopeModalOverlay").classList.add("open");
+  }
+  document.getElementById("scopeCancelBtn").addEventListener("click", closeScopeModal);
+  document.getElementById("scopeClose").addEventListener("click", closeScopeModal);
+  document.getElementById("scopeApplyBtn").addEventListener("click", function(){
+    var scope = document.getElementById("scopeRadioThis").checked ? "this"
+              : document.getElementById("scopeRadioFuture").checked ? "future" : "all";
+    var cb = scopeCb;
+    closeScopeModal();
+    if(cb) cb(scope);
+  });
+
+  // scope: "this" (one date), "future" (this date onward) or "all" (the whole series).
+  function applySeriesEdit(rid, scope, occ, vals){
+    var r = state.scheduled.filter(function(x){ return x.id === rid; })[0];
+    if(!r) return;
+    if(!r.revisions) r.revisions = [];
+    if(!r.overrides) r.overrides = {};
+    if(scope === "future" && occ <= r.startDate) scope = "all";   // nothing earlier to protect
+    if(scope === "all"){
+      if(vals.valuesChanged){
+        r.type = vals.type; r.amount = vals.amount; r.description = vals.description;
+        r.revisions = []; r.overrides = {};
+      }
+      r.startDate = vals.startDate; r.frequency = vals.frequency; r.endDate = vals.endDate;
+    } else if(scope === "future"){
+      r.revisions = r.revisions.filter(function(v){ return v.from < occ; });
+      r.revisions.push({from:occ, type:vals.type, amount:vals.amount, description:vals.description});
+      Object.keys(r.overrides).forEach(function(k){ if(k >= occ) delete r.overrides[k]; });
+    } else {
+      delete r.overrides[occ];
+      var base = valuesOn(r, occ);
+      if(base.type !== vals.type || base.amount !== vals.amount || base.description !== vals.description){
+        r.overrides[occ] = {type:vals.type, amount:vals.amount, description:vals.description};
+      }
+    }
+    r.updatedAt = Date.now();
   }
 
   document.getElementById("typeInBtn").addEventListener("click", function(){ setType("in"); });
@@ -1296,8 +1435,25 @@ html{touch-action:manipulation;}
       if(a){ a.type = pendingType; a.amount = amount; a.description = desc; a.date = date; a.updatedAt = now; }
     } else if(editing.kind === "scheduled" && repeat !== "none"){
       var r = state.scheduled.filter(function(x){ return x.id === editing.id; })[0];
-      if(r){ r.type = pendingType; r.amount = amount; r.description = desc; r.startDate = date;
-             r.frequency = repeat; r.endDate = endDate; r.updatedAt = now; }
+      if(r){
+        var occ = editing.date;
+        var cur = occ ? valuesOn(r, occ) : latestValues(r);
+        var scheduleChanged = date !== r.startDate || repeat !== r.frequency || endDate !== (r.endDate || null);
+        var valuesChanged = pendingType !== cur.type || amount !== cur.amount || desc !== cur.description;
+        if(!scheduleChanged && !valuesChanged){ closeAddModal(); return; }
+        var vals = {type:pendingType, amount:amount, description:desc, startDate:date, frequency:repeat,
+                    endDate:endDate, valuesChanged:valuesChanged};
+        var rid = r.id;
+        // Ask which transactions to change; start date / repeat / end date can only apply to all of them.
+        askScope(occ, !!occ && !scheduleChanged, function(scope){
+          applySeriesEdit(rid, scope, occ, vals);
+          saveState();
+          closeAddModal();
+          renderCalendar();
+          if(selectedDate) renderDrawer();
+        });
+        return;
+      }
     } else {
       // Switched between one-time and recurring: replace the item and tombstone the old one.
       if(editing.kind === "adhoc") state.adhoc = state.adhoc.filter(function(x){ return x.id !== editing.id; });
@@ -1375,11 +1531,12 @@ html{touch-action:manipulation;}
         info.className = "rec-info";
         var desc = document.createElement("div");
         desc.className = "desc";
-        desc.textContent = rule.description;
+        var lv = latestValues(rule);
+        desc.textContent = lv.description;
         info.appendChild(desc);
         var meta = document.createElement("div");
         meta.className = "meta";
-        meta.textContent = FREQ_LABEL[rule.frequency] + " · from " + fmtShortDate(rule.startDate) + (rule.endDate ? " to " + fmtShortDate(rule.endDate) : "");
+        meta.textContent = FREQ_LABEL[rule.frequency] + " · from " + fmtShortDate(rule.startDate) + (rule.endDate ? " to " + fmtShortDate(rule.endDate) : "") + (hasSeriesChanges(rule) ? " · has changes" : "");
         info.appendChild(meta);
         row.appendChild(info);
 
@@ -1388,8 +1545,8 @@ html{touch-action:manipulation;}
         right.style.alignItems = "center";
         right.style.gap = "10px";
         var amt = document.createElement("div");
-        amt.className = "rec-amt " + rule.type;
-        amt.textContent = (rule.type==="in"?"+":"-") + fmtMoney(rule.amount).replace("-","");
+        amt.className = "rec-amt " + lv.type;
+        amt.textContent = (lv.type==="in"?"+":"-") + fmtMoney(lv.amount).replace("-","");
         right.appendChild(amt);
         var del = document.createElement("button");
         del.className = "txn-del";
@@ -1430,6 +1587,7 @@ html{touch-action:manipulation;}
   document.getElementById("overlay").addEventListener("click", closeDrawer);
   document.addEventListener("keydown", function(e){
     if(e.key === "Escape"){
+      if(document.getElementById("scopeModalOverlay").classList.contains("open")){ closeScopeModal(); return; }
       closeDrawer();
       closeAddModal();
       closeOpeningModal();
@@ -1481,8 +1639,26 @@ html{touch-action:manipulation;}
       var amt = Number(t.amount);
       if((t.type !== "in" && t.type !== "out") || !isFinite(amt) || amt <= 0) return;
       if(!DATE_RE.test(t.startDate) || !FREQS.hasOwnProperty(t.frequency)) return;
+      var vals = function(x){
+        var a = Number(x && x.amount);
+        if(!x || (x.type !== "in" && x.type !== "out") || !isFinite(a) || a <= 0) return null;
+        return {type:x.type, amount:a, description:String(x.description || "").slice(0,200)};
+      };
+      var revs = [], ovs = {};
+      (Array.isArray(t.revisions) ? t.revisions : []).forEach(function(rv){
+        var v = vals(rv);
+        if(v && DATE_RE.test(rv.from)) revs.push({from:rv.from, type:v.type, amount:v.amount, description:v.description});
+      });
+      revs.sort(function(x, y){ return x.from < y.from ? -1 : (x.from > y.from ? 1 : 0); });
+      if(t.overrides && typeof t.overrides === "object"){
+        Object.keys(t.overrides).sort().forEach(function(k){
+          var v = DATE_RE.test(k) ? vals(t.overrides[k]) : null;
+          if(v) ovs[k] = v;
+        });
+      }
       out.scheduled.push({id:t.id, type:t.type, amount:amt, description:String(t.description || "").slice(0,200),
-        startDate:t.startDate, frequency:t.frequency, endDate: DATE_RE.test(t.endDate) ? t.endDate : null, updatedAt:stamp(t.updatedAt)});
+        startDate:t.startDate, frequency:t.frequency, endDate: DATE_RE.test(t.endDate) ? t.endDate : null, updatedAt:stamp(t.updatedAt),
+        revisions:revs, overrides:ovs});
     });
     (Array.isArray(s.deleted) ? s.deleted : []).forEach(function(id){
       if(typeof id === "string") out.deleted.push(id);
